@@ -9,6 +9,8 @@ const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 if (!DEEPGRAM_API_KEY) throw new Error('Missing DEEPGRAM_API_KEY in .env');
 
 const PORT = Number(process.env.PORT) || 3001;
+const DG_ENDPOINTING = Number(process.env.DG_ENDPOINTING) || 300;
+const DG_UTTERANCE_END_MS = Number(process.env.DG_UTTERANCE_END_MS) || 1000;
 
 interface Segment {
   speaker: number;
@@ -53,7 +55,9 @@ wss.on('connection', (clientWs: WebSocket) => {
       smart_format: 'true',
       interim_results: 'true',
       diarize: 'true',
-      endpointing: 100,
+      endpointing: DG_ENDPOINTING,
+      utterance_end_ms: DG_UTTERANCE_END_MS,
+      vad_events: 'true',
       Authorization: `Token ${DEEPGRAM_API_KEY}`,
     })
     .then((socket) => {
@@ -65,6 +69,12 @@ wss.on('connection', (clientWs: WebSocket) => {
       });
 
       socket.on('message', (data) => {
+        if (data.type === 'UtteranceEnd') {
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({ type: 'utterance_end' }));
+          }
+          return;
+        }
         if (data.type !== 'Results') return;
         const alt = data.channel.alternatives[0];
         if (!alt) return;

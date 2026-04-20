@@ -1,6 +1,7 @@
 import { useState, useRef, useCallback } from 'react';
 
 const WS_URL = 'ws://localhost:3001';
+const CHUNK_INTERVAL_MS = Number(import.meta.env.VITE_CHUNK_INTERVAL_MS) || 3000;
 
 type Status = 'idle' | 'connecting' | 'recording' | 'error';
 
@@ -12,6 +13,7 @@ interface Segment {
 type ServerMessage =
   | { type: 'ready' }
   | { type: 'segments'; segments: Segment[]; is_final: boolean }
+  | { type: 'utterance_end' }
   | { type: 'error'; message: string };
 
 const SPEAKER_COLORS: { bg: string; badge: string; text: string }[] = [
@@ -56,7 +58,15 @@ function App() {
 
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          sampleRate: 16000,
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       streamRef.current = stream;
     } catch (err) {
       console.error('[mic] error:', err);
@@ -92,8 +102,17 @@ function App() {
           }
         };
 
-        recorder.start(250);
+        recorder.start(CHUNK_INTERVAL_MS);
         setStatus('recording');
+      }
+
+      if (msg.type === 'utterance_end') {
+        setInterimSegments((prev) => {
+          if (prev.length > 0) {
+            setFinalSegments((f) => mergeSegments(f, prev));
+          }
+          return [];
+        });
       }
 
       if (msg.type === 'segments') {
