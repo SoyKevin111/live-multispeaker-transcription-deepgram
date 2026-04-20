@@ -49,10 +49,11 @@ wss.on('connection', (clientWs: WebSocket) => {
   const dgSocket = dgClient.listen.v1
     .connect({
       model: 'nova-2',
-      language: 'es',
+      language: 'multi',
       smart_format: 'true',
       interim_results: 'true',
       diarize: 'true',
+      endpointing: 100,
       Authorization: `Token ${DEEPGRAM_API_KEY}`,
     })
     .then((socket) => {
