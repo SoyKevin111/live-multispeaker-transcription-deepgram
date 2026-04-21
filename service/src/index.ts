@@ -9,6 +9,7 @@ const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 if (!DEEPGRAM_API_KEY) throw new Error('Missing DEEPGRAM_API_KEY in .env');
 
 const PORT = Number(process.env.PORT) || 3001;
+const CHUNK_INTERVAL = Number(process.env.CHUNK_INTERVAL) || 3000;
 
 interface Segment {
   speaker: number;
@@ -36,93 +37,54 @@ function groupWordsBySpeaker(words: Word[]): Segment[] {
   return segments;
 }
 
+const dgClient = new DeepgramClient({ apiKey: DEEPGRAM_API_KEY });
 const server = http.createServer();
 const wss = new WebSocketServer({ server });
 
-console.log(`[server] starting on port ${PORT}`);
+console.log(`[server] starting on port ${PORT} — chunk interval: ${CHUNK_INTERVAL}ms`);
 
 wss.on('connection', (clientWs: WebSocket) => {
   console.log('[ws] client connected');
 
-  const dgClient = new DeepgramClient({ apiKey: DEEPGRAM_API_KEY });
-
-  const dgSocket = dgClient.listen.v1
-    .connect({
-      model: 'nova-2',
-      language: 'multi',
-      smart_format: 'true',
-      interim_results: 'true',
-      diarize: 'true',
-      endpointing: 100,
-      Authorization: `Token ${DEEPGRAM_API_KEY}`,
-    })
-    .then((socket) => {
-      socket.on('open', () => {
-        console.log('[deepgram] connection open');
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(JSON.stringify({ type: 'ready' }));
-        }
-      });
-
-      socket.on('message', (data) => {
-        if (data.type !== 'Results') return;
-        const alt = data.channel.alternatives[0];
-        if (!alt) return;
-
-        const words = alt.words as Word[];
-        if (!words || words.length === 0) return;
-
-        // RAW LOG: ver qué speakers manda Deepgram realmente
-        console.log(
-          `[deepgram] words (final=${data.is_final} speech_final=${data.speech_final}):`,
-          words.map((w) => `${w.punctuated_word ?? w.word}[spk=${w.speaker}]`).join(' '),
-        );
-
-        const segments = groupWordsBySpeaker(words);
-        console.log(`[deepgram] segments:`, segments);
-
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(
-            JSON.stringify({
-              type: 'segments',
-              segments,
-              is_final: data.is_final ?? false,
-            }),
-          );
-        }
-      });
-
-      socket.on('error', (err) => {
-        console.error('[deepgram] error:', err);
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(JSON.stringify({ type: 'error', message: String(err) }));
-        }
-      });
-
-      socket.on('close', () => {
-        console.log('[deepgram] connection closed');
-      });
-
-      socket.connect();
-      return socket;
-    })
-    .catch((err: unknown) => {
-      console.error('[deepgram] connect failed:', err);
-      clientWs.close();
-      return null;
-    });
+  clientWs.send(JSON.stringify({ type: 'ready', chunkInterval: CHUNK_INTERVAL }));
 
   clientWs.on('message', async (data: Buffer) => {
-    const socket = await dgSocket;
-    if (socket && socket.readyState === 1) {
-      socket.sendMedia(data);
+    try {
+      const response = await dgClient.listen.v1.media.transcribeFile(data, {
+        model: 'nova-2',
+        language: 'multi',
+        smart_format: true,
+        diarize: true,
+      });
+
+      if (!('results' in response)) return;
+
+      const alt = response.results?.channels?.[0]?.alternatives?.[0];
+      if (!alt?.words?.length) return;
+
+      const words = alt.words as Word[];
+
+      console.log(
+        '[deepgram] words:',
+        words.map((w) => `${w.punctuated_word ?? w.word}[spk=${w.speaker}]`).join(' '),
+      );
+
+      const segments = groupWordsBySpeaker(words);
+      console.log('[deepgram] segments:', segments);
+
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'segments', segments }));
+      }
+    } catch (err) {
+      console.error('[deepgram] transcribe failed:', err);
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'error', message: String(err) }));
+      }
     }
   });
 
-  clientWs.on('close', async () => {
+  clientWs.on('close', () => {
     console.log('[ws] client disconnected');
-    const socket = await dgSocket;
-    socket?.close();
   });
 });
 

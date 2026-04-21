@@ -10,16 +10,16 @@ interface Segment {
 }
 
 type ServerMessage =
-  | { type: 'ready' }
-  | { type: 'segments'; segments: Segment[]; is_final: boolean }
+  | { type: 'ready'; chunkInterval: number }
+  | { type: 'segments'; segments: Segment[] }
   | { type: 'error'; message: string };
 
 const SPEAKER_COLORS: { bg: string; badge: string; text: string }[] = [
-  { bg: 'bg-blue-500',    badge: 'bg-blue-500/20 text-blue-300 ring-blue-500/40',    text: 'text-blue-100'    },
+  { bg: 'bg-blue-500',    badge: 'bg-blue-500/20 text-blue-300 ring-blue-500/40',       text: 'text-blue-100'    },
   { bg: 'bg-orange-500',  badge: 'bg-orange-500/20 text-orange-300 ring-orange-500/40',  text: 'text-orange-100'  },
   { bg: 'bg-emerald-500', badge: 'bg-emerald-500/20 text-emerald-300 ring-emerald-500/40', text: 'text-emerald-100' },
   { bg: 'bg-purple-500',  badge: 'bg-purple-500/20 text-purple-300 ring-purple-500/40',  text: 'text-purple-100'  },
-  { bg: 'bg-pink-500',    badge: 'bg-pink-500/20 text-pink-300 ring-pink-500/40',    text: 'text-pink-100'    },
+  { bg: 'bg-pink-500',    badge: 'bg-pink-500/20 text-pink-300 ring-pink-500/40',        text: 'text-pink-100'    },
   { bg: 'bg-yellow-500',  badge: 'bg-yellow-500/20 text-yellow-300 ring-yellow-500/40',  text: 'text-yellow-100'  },
 ];
 
@@ -42,13 +42,44 @@ function mergeSegments(prev: Segment[], incoming: Segment[]): Segment[] {
 
 function App() {
   const [status, setStatus] = useState<Status>('idle');
-  const [finalSegments, setFinalSegments] = useState<Segment[]>([]);
-  const [interimSegments, setInterimSegments] = useState<Segment[]>([]);
+  const [segments, setSegments] = useState<Segment[]>([]);
   const [errorMsg, setErrorMsg] = useState('');
 
   const wsRef = useRef<WebSocket | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const startRecordingCycle = useCallback(
+    (stream: MediaStream, ws: WebSocket, chunkInterval: number) => {
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+
+      const startChunk = () => {
+        const recorder = new MediaRecorder(stream, { mimeType });
+        recorderRef.current = recorder;
+
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+          }
+        };
+
+        recorder.start();
+      };
+
+      startChunk();
+
+      intervalRef.current = setInterval(() => {
+        recorderRef.current?.stop();
+        startChunk();
+      }, chunkInterval);
+
+      setStatus('recording');
+    },
+    [],
+  );
 
   const start = useCallback(async () => {
     setStatus('connecting');
@@ -65,44 +96,19 @@ function App() {
       return;
     }
 
-    console.log('[ws] connecting to', WS_URL);
     const ws = new WebSocket(WS_URL);
     wsRef.current = ws;
-
-    ws.onopen = () => {
-      console.log('[ws] connected — waiting for deepgram ready...');
-    };
 
     ws.onmessage = (event) => {
       const msg: ServerMessage = JSON.parse(event.data as string);
       console.log('[ws] message:', msg);
 
       if (msg.type === 'ready') {
-        console.log('[ws] deepgram ready — starting recorder');
-        const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-          ? 'audio/webm;codecs=opus'
-          : 'audio/webm';
-
-        const recorder = new MediaRecorder(stream, { mimeType });
-        recorderRef.current = recorder;
-
-        recorder.ondataavailable = (e) => {
-          if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-            ws.send(e.data);
-          }
-        };
-
-        recorder.start(250);
-        setStatus('recording');
+        startRecordingCycle(stream, ws, msg.chunkInterval);
       }
 
       if (msg.type === 'segments') {
-        if (msg.is_final) {
-          setFinalSegments((prev) => mergeSegments(prev, msg.segments));
-          setInterimSegments([]);
-        } else {
-          setInterimSegments(msg.segments);
-        }
+        setSegments((prev) => mergeSegments(prev, msg.segments));
       }
 
       if (msg.type === 'error') {
@@ -111,36 +117,30 @@ function App() {
       }
     };
 
-    ws.onerror = (e) => {
-      console.error('[ws] error:', e);
+    ws.onerror = () => {
       setErrorMsg('Error de conexión con el servidor');
       setStatus('error');
     };
 
-    ws.onclose = (e) => {
-      console.log('[ws] closed', e.code, e.reason);
+    ws.onclose = () => {
       setStatus('idle');
-      setInterimSegments([]);
     };
-  }, []);
+  }, [startRecordingCycle]);
 
   const stop = useCallback(() => {
-    console.log('[app] stopping');
+    if (intervalRef.current) clearInterval(intervalRef.current);
     recorderRef.current?.stop();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     wsRef.current?.close();
     setStatus('idle');
-    setInterimSegments([]);
   }, []);
 
   const clear = useCallback(() => {
-    setFinalSegments([]);
-    setInterimSegments([]);
+    setSegments([]);
   }, []);
 
   const isRecording = status === 'recording';
   const isConnecting = status === 'connecting';
-  const hasContent = finalSegments.length > 0 || interimSegments.length > 0;
 
   return (
     <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center gap-8 p-8">
@@ -181,36 +181,20 @@ function App() {
       )}
 
       <div className="w-full max-w-2xl bg-gray-900 rounded-2xl p-6 min-h-48 flex flex-col gap-4">
-        {hasContent ? (
-          <>
-            {finalSegments.map((seg, i) => {
-              const color = getSpeakerColor(seg.speaker);
-              return (
-                <div key={i} className="flex gap-3 items-start">
-                  <span
-                    className={`shrink-0 mt-0.5 text-xs font-bold px-2 py-0.5 rounded-full ring-1 ${color.badge}`}
-                  >
-                    S{seg.speaker + 1}
-                  </span>
-                  <p className={`leading-relaxed ${color.text}`}>{seg.text}</p>
-                </div>
-              );
-            })}
-
-            {interimSegments.map((seg, i) => {
-              const color = getSpeakerColor(seg.speaker);
-              return (
-                <div key={`interim-${i}`} className="flex gap-3 items-start opacity-60">
-                  <span
-                    className={`shrink-0 mt-0.5 text-xs font-bold px-2 py-0.5 rounded-full ring-1 ${color.badge}`}
-                  >
-                    S{seg.speaker + 1}
-                  </span>
-                  <p className="leading-relaxed text-gray-400 italic">{seg.text}</p>
-                </div>
-              );
-            })}
-          </>
+        {segments.length > 0 ? (
+          segments.map((seg, i) => {
+            const color = getSpeakerColor(seg.speaker);
+            return (
+              <div key={i} className="flex gap-3 items-start">
+                <span
+                  className={`shrink-0 mt-0.5 text-xs font-bold px-2 py-0.5 rounded-full ring-1 ${color.badge}`}
+                >
+                  S{seg.speaker + 1}
+                </span>
+                <p className={`leading-relaxed ${color.text}`}>{seg.text}</p>
+              </div>
+            );
+          })
         ) : (
           <p className="text-gray-500 italic">Presiona &quot;Iniciar&quot; y comienza a hablar...</p>
         )}
